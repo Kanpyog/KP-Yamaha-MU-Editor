@@ -23,17 +23,27 @@ Choose **Read from device**, then select all settings, effects only, or drum map
 
 ## Save and send settings
 
-Use **Save** to export an MU set (JSON) or an SMF Format 1 file. Use the **Library** to import and export SysEx. Data read from the device is also saved in `userdata/backups/`.
+Use **Save** to export an MU set (JSON) or an SMF Format 1 file. Use the **Library** to import and export SysEx.
+
+Individual edits are sent immediately while connected. An edit is marked “Device value unverified” until the editor reads a matching value from the device.
+
+Use **Verify and back up all settings** in the connection tab of Preferences to create a device backup. The editor saves settings to `userdata/backups/` once both reads agree. A regular **Read from device** operation uses one pass and saves the received data to `userdata/logs/`.
+
+Use **Open Windows MIDI settings** in the connection tab to open the Windows tool for changing the MIDI API mode. If the tool is unavailable, this opens Microsoft's guide.
 
 SMF export and **Send to device** offer the same scopes as device reads. Effects include assignments, send levels, and EQ. Drum maps contain per-note settings for each Drum Setup. Both partial scopes preserve voice and drum kit selections when exporting or sending. In a sequencer, place the drum map SysEx after the Program Change that selects the kit.
 
-Open the saved MU set, connect to the unit, then choose **Send to device**. A bulk send first reads and backs up the device settings, then reads back the settings sent in bulk to verify them.
+Open the saved MU set, connect to the unit, then choose **Send to device**. A bulk send compares two reads before backing up the device settings. It then reads each block sent in bulk twice to verify the write.
 
-After confirmation, **XG RESET** backs up the settings held on the PC, returns the unit to its XG initial state, and reads the settings again. To keep changes made on the device, read and save them before resetting.
+After confirmation, **XG RESET** backs up the settings held on the PC, returns the unit to its XG initial state, and reads the settings again. To keep changes made on the device, use **Verify and back up all settings** before resetting.
 
 ## Play MIDI files
 
 Use **MIDI file** at the bottom to select an SMF Format 0 or 1 file and play it through the connected MU. Enable **Use song voices/settings** to send supported Bank Select, Program Change, and setup SysEx messages as well. A song containing an initialization message may change device settings.
+
+- The slider shows the current bar and the total bar count. Drag it to select a bar. When you seek during playback, the song continues from the bar you selected.
+- Press **Space** to play or stop. The cursor stays at the current bar when you stop. Playback starts at the beginning of the selected bar.
+- Move the cursor to each boundary and press **A** or **B**. Turn on **A–B loop** to repeat from the start of bar A through the end of bar B. Seeking outside that range turns looping off.
 
 ## LCD editor
 

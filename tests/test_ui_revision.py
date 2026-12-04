@@ -2,10 +2,10 @@
 import tempfile,unittest,json
 from pathlib import Path
 from unittest.mock import patch
-from PySide6.QtCore import Qt,QPointF,QEvent
+from PySide6.QtCore import Qt,QPoint,QPointF,QEvent
 from PySide6.QtGui import QMouseEvent,QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication,QMessageBox
+from PySide6.QtWidgets import QApplication,QMessageBox,QStyle,QStyleOptionSlider
 from kp_mu_editor.app import MainWindow,configure_application
 from kp_mu_editor.schema import PART_BY_KEY,PROFILES,DRUM,Param
 from kp_mu_editor.session import Session
@@ -127,14 +127,70 @@ class RevisionGui(unittest.TestCase):
         self.assertEqual(w.midi_file, str(destination))
         self.assertFalse(w.keep_setup.isChecked())
         w.play()
-        kind, schedule = w.engine.commands[-1]
+        kind, plan = w.engine.commands[-1]
         self.assertEqual(kind, 'play')
-        self.assertEqual([raw for _,_,_,raw in schedule if raw[0] == 0xF0],
+        self.assertEqual([raw for _,_,_,raw in plan.first.events if raw[0] == 0xF0],
                          [raw for _,raw in w.engine.sent])
         w.session = Session('MU500')
         w.detected_name = 'MU500'
         w.play()
-        self.assertEqual([raw for _,_,_,raw in w.engine.commands[-1][1]], [bytes.fromhex('90 3C 40')])
+        self.assertEqual([raw for _,_,_,raw in w.engine.commands[-1][1].first.events], [bytes.fromhex('90 3C 40')])
+
+    def test_playback_measure_drag_space_seek_and_markers(self):
+        import mido
+        w=self.w
+        path=Path(self.temp.name)/'four_bars.mid'
+        midi=mido.MidiFile(type=0,ticks_per_beat=480)
+        midi.tracks.append(mido.MidiTrack([
+            mido.Message('note_on',note=60,time=0),
+            mido.MetaMessage('end_of_track',time=7680),
+        ]))
+        midi.save(path)
+        self.assertTrue(w.select_midi_file(path))
+        slider=w.midi_seek
+        self.assertEqual((slider.minimum(),slider.maximum()),(1,4))
+        self.assertEqual(w.midi_measure.text(),'小節 1 / 4')
+        self.assertFalse(w.ab_loop.isEnabled())
+
+        option=QStyleOptionSlider();slider.initStyleOption(option)
+        style=slider.style()
+        handle=style.subControlRect(QStyle.ComplexControl.CC_Slider,option,QStyle.SubControl.SC_SliderHandle,slider)
+        groove=style.subControlRect(QStyle.ComplexControl.CC_Slider,option,QStyle.SubControl.SC_SliderGroove,slider)
+        end=QPoint(groove.right()-handle.width()//2,handle.center().y())
+        QTest.mousePress(slider,Qt.MouseButton.LeftButton,pos=handle.center())
+        QTest.mouseMove(slider,end)
+        QTest.mouseRelease(slider,Qt.MouseButton.LeftButton,pos=end)
+        self.assertEqual(slider.value(),4)
+
+        slider.setValue(2);w.marker_a_button.click()
+        slider.setValue(3);w.marker_b_button.click()
+        w.ab_loop.click()
+        self.assertEqual(slider.markers,(2,3))
+        self.assertTrue(w.ab_loop.isChecked())
+        w.activateWindow();slider.setFocus();self.application.processEvents()
+        QTest.keyClick(slider,Qt.Key.Key_Space)
+        kind,plan=w.engine.commands[-1]
+        self.assertEqual((kind,plan.first.start,plan.repeat.start,plan.repeat.end),('play',4,2,6))
+        w.engine.playhead=(plan.token,2.1)
+        w.tick()
+        self.assertEqual(w.midi_measure.text(),'小節 2 / 4')
+        slider.setValue(3)
+        second=w.engine.commands[-1][1]
+        self.assertGreater(second.token,plan.token)
+        self.assertEqual(second.first.start,4)
+        w.tick()
+        self.assertEqual(slider.value(),3)
+        QTest.keyClick(slider,Qt.Key.Key_Space)
+        self.assertTrue(w.engine.stopped)
+        self.assertEqual(slider.value(),3)
+        slider.setValue(4)
+        self.assertFalse(w.ab_loop.isChecked())
+        w.navigate(1)
+        search=w.pages[1].search;search.setFocus();self.application.processEvents()
+        before=len(w.engine.commands)
+        QTest.keyClicks(search,'bell pad')
+        self.assertEqual(search.text(),'bell pad')
+        self.assertEqual(len(w.engine.commands),before)
 
     def test_native_basic_changes_are_sent_and_do_not_echo(self):
         w=self.w;self.assertEqual(w.voice_map.currentData(),1)
@@ -152,7 +208,9 @@ class RevisionGui(unittest.TestCase):
         self.assertTrue(control.lineEdit().font().bold())
         self.assertEqual(self.packets()[-1].data,bytes([76]))
         control.setValue(2);w.refresh();self.assertFalse(control.property('modified'));self.assertFalse(control.font().bold())
-        w.engine.sent.clear();w.on_received(change((8,0,0x23),[76]));w.refresh()
+        w.engine.sent.clear()
+        w.on_received(change((8,0,0x23),[66]));w.refresh()
+        w.on_received(change((8,0,0x23),[76]));w.refresh()
         self.assertTrue(control.property('modified'));self.assertEqual(w.engine.sent,[])
 
     def test_first_edit_undo_transmits_the_initial_value(self):

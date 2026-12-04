@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
 from PySide6.QtCore import Qt,QTimer,QUrl
 from PySide6.QtGui import QColor,QDesktopServices
@@ -403,7 +404,11 @@ class Settings(QWidget):
 
     def make_connection(self):
         w=QWidget();l=QVBoxLayout(w);self.connection_info=label('');l.addWidget(self.connection_info)
-        row=QHBoxLayout();row.addWidget(button('MIDI接続を設定',self.app.connect_dialog,True));row.addWidget(button('全設定を取得・退避',self.app.read_all));row.addStretch();l.addLayout(row)
+        row=QHBoxLayout();row.addWidget(button('MIDI接続を設定',self.app.connect_dialog,True))
+        row.addWidget(button('全設定を照合・退避',self.app.back_up_device))
+        self.windows_midi_button=button('Windows MIDI設定を開く',self.open_windows_midi_settings)
+        self.windows_midi_button.setToolTip('Windows MIDIのAPIモードを変更するための画面を開きます。')
+        row.addWidget(self.windows_midi_button);row.addStretch();l.addLayout(row)
         self.thru=QCheckBox('入力したチャンネルメッセージを出力へスルーする');self.thru.toggled.connect(lambda v:setattr(self.app.engine,'thru',v));l.addWidget(self.thru)
         self.thru_port=QComboBox();self.thru_port.addItems(['スルー出力 A','スルー出力 B','スルー出力 C','スルー出力 D']);self.thru_port.currentIndexChanged.connect(lambda v:setattr(self.app.engine,'thru_port',v));l.addWidget(self.thru_port)
         l.addWidget(label('本体取得は既存の設定を変更しません。接続中のパラメーター変更は即時送信されます。外部DAWの変更は、このアプリを通らない場合は再取得が必要です。'))
@@ -411,6 +416,20 @@ class Settings(QWidget):
         for r,p in enumerate(PROFILES.values()):
             for c,v in enumerate((p.name,p.parts,p.polyphony,p.insertions,p.drums,'実機未検証・サポート外' if p.unsupported else 'MU500で検証' if p.name=='MU500' else '仕様書対応・実機未検証')):self.capabilities.setItem(r,c,item(v))
         self.capabilities.resizeColumnsToContents();l.addWidget(self.capabilities);self.tabs.addTab(w,'接続')
+
+    def open_windows_midi_settings(self):
+        for variable in ('APPDATA','ProgramData'):
+            root=os.environ.get(variable)
+            if not root:continue
+            programs=Path(root)/'Microsoft'/'Windows'/'Start Menu'/'Programs'
+            for shortcut in programs.rglob('*MIDI Troubleshooting and Repair.lnk'):
+                if shortcut.is_file() and QDesktopServices.openUrl(QUrl.fromLocalFile(str(shortcut))):
+                    return
+        guide=QUrl('https://microsoft.github.io/MIDI/kb/how-to-change-api-mode/')
+        if QDesktopServices.openUrl(guide):
+            self.app.status('MicrosoftのWindows MIDI設定ガイドを開きました。')
+        else:
+            self.app.error('Windows MIDI設定の案内を開けませんでした。')
 
     def make_controls(self):
         w=QWidget();l=QVBoxLayout(w);l.addWidget(label('CCは受信チャンネル全体に作用します。同じチャンネルのレイヤーにも共通して効きます。'))

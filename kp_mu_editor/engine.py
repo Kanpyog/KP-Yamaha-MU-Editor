@@ -5,12 +5,12 @@ from datetime import datetime
 import heapq,json,queue,threading,time,itertools,traceback
 from PySide6.QtCore import QObject, Signal
 from .winmm import Transport
-from .protocol import parse, request, is_setup_packet, TG300B_SYSTEM_ON
-from .smf import load_smf_file
-from .lcd import is_lcd_packet
+from .protocol import parse, request, is_setup_packet
+from .playback import load_midi
 from .schema import CC_PART
 from .catalog import Catalog
 from .read_trace import ReadTrace
+from .session import atomic_write
 from .dependencies import midi_library
 
 
@@ -37,6 +37,8 @@ class Engine(QObject):
         self.thru=False
         self.thru_port=0
         self.schedule=[];self.play_start=0;self.playing=False
+        self.playhead=None
+        self._playback=None;self._section=None;self._requested_playback=None
         self.catalog=Catalog();self.effect_types={}
         self._read_trace=None;self._read_stats=None
         self.diagnostics=diagnostics;self._command_ids=itertools.count(1);self._health_at=0
@@ -44,6 +46,10 @@ class Engine(QObject):
         if self._thread:self._thread.start()
 
     def submit(self,kind,payload=None):
+        if kind=='play':
+            self._requested_playback=payload.token
+        elif kind in ('open','close','read','read_backup','xg_reset','send_set','stop'):
+            self._requested_playback=None
         identifier=next(self._command_ids)
         self.commands.put((kind,payload,time.monotonic(),identifier))
         self.diagnose('command_queued',kind=kind,command_id=identifier,queue_depth=self.commands.qsize())
@@ -119,8 +125,7 @@ class Engine(QObject):
         self.activity.emit('TX '+raw.hex(' ')[:180])
         return elapsed
 
-    def _read(self,blocks,label,notify=True,clear_cancel=True,*,retry=False):
-        blocks=list(blocks)
+    def _capture(self,blocks,label,notify,clear_cancel,*,retry):
         captured={};requested={};pending=[];skipped=0;retry_requests=0;recovered=0
         gap=.008;last_request=0.;good_streak=0;read_started=time.monotonic()
         if clear_cancel:self.cancel.clear()
@@ -191,20 +196,36 @@ class Engine(QObject):
                 if trace:trace.record('retry',model=model,address=list(address),attempt=attempt+1,recovery=recovery,reason=reason,gap_ms=gap*1000)
             return False
 
+        def needs_wide_parameters(block):
+            model,address=block[:2]
+            if model!=0x4c or address[0]!=3 or not 0x30<=address[2]<=0x42:
+                return True
+            type_packet=captured.get((0x4c,(3,address[1],0)))
+            if type_packet is None:
+                return None
+            return parse(type_packet).data[0] in (5,6,7,8)
+
         completed=False
         try:
             for i,block in enumerate(blocks):
-                model,address=block[:2]
                 if self.cancel.is_set():break
-                if model==0x4c and address[0]==3 and 0x30<=address[2]<=0x42:
-                    type_packet=captured.get((0x4c,(3,address[1],0)))
-                    if type_packet and parse(type_packet).data[0] not in (5,6,7,8):skipped+=1;continue
+                needed=needs_wide_parameters(block)
+                if needed is None and retry:
+                    pending.append(block)
+                    continue
+                if not needed:
+                    skipped+=1
+                    continue
                 if not read_block(block,3 if retry else 1) and retry:pending.append(block)
                 if i%8==0:self.progress.emit(i+1,len(blocks),label)
-            # Recovery is only used for the complete backup required before writing.
+            # A backup can retry invalid or missing replies. Deferred insertion
+            # fields can be requested once the earlier type block is known.
             for i,block in enumerate(pending):
                 if self.cancel.is_set():break
                 if (block[0],tuple(block[1])) in captured:continue
+                if not needs_wide_parameters(block):
+                    skipped+=1
+                    continue
                 gap=.05
                 self.progress.emit(i+1,len(pending),label+'・未取得を再試行')
                 read_block(block,2,True)
@@ -220,21 +241,54 @@ class Engine(QObject):
                 if trace.error:self.activity.emit('取得診断ログの保存エラー：'+trace.error)
             self._read_trace=None;self._read_stats=None
         self.progress.emit(len(captured),len(blocks)-skipped,label)
-        if captured:
-            folder=self.data_dir/'backups';folder.mkdir(parents=True,exist_ok=True)
-            stamp=datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-            path=folder/f'{stamp}.syx';path.write_bytes(b''.join(captured.values()))
-        else:path=None
-        report={'count':len(captured),'missing':missing,'cancelled':self.cancel.is_set(),'backup':str(path) if path else '',
+        report={'count':len(captured),'missing':missing,'cancelled':self.cancel.is_set(),
                 'expected':len(blocks)-skipped,'retry_requests':retry_requests,'recovered':recovered,
                 **stats,
                 'diagnostic_log':str(trace.path) if trace else '',
                 'elapsed_s':round(time.monotonic()-read_started,3),'timings':timings,'slowest_responses':slowest}
+        return captured,report
+
+    def _read(self,blocks,label,notify=True,clear_cancel=True,*,verify=False):
+        started=time.monotonic()
+        blocks=list(blocks)
+        captured,report=self._capture(blocks,label,notify and not verify,clear_cancel,retry=verify)
+        report.update(backup='',capture='',verified=False)
+        stamp=datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        if verify:
+            if captured and not report['missing'] and not report['cancelled']:
+                # Drop late responses to the first pass before issuing the
+                # same requests again into a fresh capture.
+                self._poll(notify=False)
+                repeated,second=self._capture(blocks,label+'（再照合）',False,False,retry=True)
+                expected=captured.keys()|repeated.keys()
+                expected.update((model,tuple(address)) for model,address in second['missing'])
+                agreed={key:raw for key,raw in captured.items() if repeated.get(key)==raw}
+                report.update(
+                    count=len(agreed),expected=len(expected),cancelled=second['cancelled'],
+                    missing=[[model,list(address)] for model,address in sorted(expected-agreed.keys())],
+                    verification_log=second['diagnostic_log'])
+                for key in ('retry_requests','recovered','invalid','unrecognized'):
+                    report[key]+=second[key]
+                for key,value in second['timings'].items():
+                    report['timings'][key]+=value
+                if not report['missing'] and not report['cancelled']:
+                    path=self.data_dir/'backups'/f'verified_{stamp}.syx'
+                    atomic_write(path,b''.join(agreed.values()))
+                    report.update(backup=str(path),verified=True)
+                    if notify:
+                        for raw in agreed.values():self.received.emit(raw)
+            else:
+                report['count']=0
+        elif captured:
+            path=self.data_dir/'logs'/f'capture_{stamp}.syx'
+            atomic_write(path,b''.join(captured.values()))
+            report['capture']=str(path)
+        report['elapsed_s']=round(time.monotonic()-started,3)
         self.diagnose('read_finished',label=label,**report)
         if notify:self.finished.emit(label,report)
         return report
 
-    def _send_batch(self,messages,label,interval):
+    def _send_batch(self,messages,label,interval,*,verify=False):
         self.cancel.clear()
         for i,(port,raw) in enumerate(messages):
             if self.cancel.is_set():break
@@ -243,37 +297,83 @@ class Engine(QObject):
             if packet and packet.bulk:
                 # Each bulk write is paced and acknowledged before advancing.
                 time.sleep(max(.15,interval))
-                captured={};key=(packet.model,packet.address)
-                for attempt in range(2):
-                    self._send(request(packet.address,model=packet.model),port)
-                    deadline=time.monotonic()+.5
-                    while time.monotonic()<deadline:
-                        self._poll(captured)
-                        if key in captured:break
-                        time.sleep(.003)
-                    if key in captured:break
-                if key not in captured:
-                    raise RuntimeError(f'本体の応答がないため送信を停止しました（{packet.model:02X} {packet.address}）。再接続してバックアップを確認してください。')
-                actual=parse(captured[key])
-                h,m,low=packet.address
-                base=0 if h==3 or low<0x20 else 0x20 if low<0x40 else 0x40
-                effect_type=self.effect_types.get((h,m,base))
-                offsets=self.catalog.readback_offsets(packet,effect_type)
-                match=len(actual.data)==len(packet.data) and all(actual.data[n]==packet.data[n] for n in (offsets if offsets is not None else range(len(packet.data))))
-                if not match:
-                    raise RuntimeError(f'本体の読み戻し値が一致しないため送信を停止しました（{packet.address}）。')
+                key=(packet.model,packet.address)
+                repeat=2 if verify else 1
+                for check_index in range(repeat):
+                    if self.cancel.is_set():break
+                    if check_index:self._poll(notify=False)
+                    captured={}
+                    for _ in range(2):
+                        self._send(request(packet.address,model=packet.model),port)
+                        deadline=time.monotonic()+.5
+                        while not self.cancel.is_set() and time.monotonic()<deadline:
+                            self._poll(captured,notify=not verify,requested={key:None})
+                            if key in captured:break
+                            time.sleep(.003)
+                        if key in captured or self.cancel.is_set():break
+                    if self.cancel.is_set():break
+                    if key not in captured:
+                        raise RuntimeError(f'本体の応答がないため送信を停止しました（{packet.model:02X} {packet.address}）。再接続してバックアップを確認してください。')
+                    actual=parse(captured[key])
+                    h,m,low=packet.address
+                    base=0 if h==3 or low<0x20 else 0x20 if low<0x40 else 0x40
+                    effect_type=self.effect_types.get((h,m,base))
+                    offsets=self.catalog.readback_offsets(packet,effect_type)
+                    match=len(actual.data)==len(packet.data) and all(actual.data[n]==packet.data[n] for n in (offsets if offsets is not None else range(len(packet.data))))
+                    if not match:
+                        raise RuntimeError(f'本体の読み戻し値が一致しないため送信を停止しました（{packet.address}）。')
+                if verify and not self.cancel.is_set():self.received.emit(captured[key])
             else:
                 self._poll()
                 if interval:time.sleep(max(.012,interval))
             if len(messages)>20 and i%4==0:self.progress.emit(i+1,len(messages),label)
         self.finished.emit(label,{'cancelled':self.cancel.is_set()})
 
-    def _panic(self):
+    def _panic(self, channels=None):
         if not self.transport:return
-        for port in self.transport.outputs:
-            for channel in range(16):
-                for number in (64,66,123,120):
-                    self._send(bytes((0xb0|channel,number,0)),port)
+        if channels is None:
+            channels=((port,channel) for port in self.transport.outputs for channel in range(16))
+        for port,channel in channels:
+            for number in (64,66,123,120):
+                self._send(bytes((0xb0|channel,number,0)),port)
+
+    def _start_section(self,section):
+        self._section=section
+        self.schedule=list(section.events)
+        heapq.heapify(self.schedule)
+        self.play_start=time.monotonic()-section.start+section.lead_in
+        self.playhead=(self._playback.token,section.start)
+        self.playing=True
+
+    def _finish_playback(self,completed=False):
+        playback=self._playback
+        self._playback=None;self._section=None
+        self.playing=False;self.schedule.clear()
+        if playback:
+            self.finished.emit('再生完了' if completed else '再生停止',
+                               {'playback_id':playback.token,'position':self.playhead[1]})
+
+    def _advance_playback(self):
+        playback=self._playback
+        if playback is None or playback.token!=self._requested_playback or self.cancel.is_set():
+            return
+        section=self._section
+        elapsed=time.monotonic()-self.play_start
+        for _ in range(128):
+            if (not self.schedule or self.schedule[0][0]>elapsed
+                    or playback.token!=self._requested_playback or self.cancel.is_set() or self.shutdown.is_set()):
+                break
+            _,order,port,raw=heapq.heappop(self.schedule)
+            self._send(raw,port)
+        self.playhead=(playback.token,max(section.start,min(section.end,elapsed)))
+        if self.schedule or elapsed<section.end or playback.token!=self._requested_playback or self.cancel.is_set():
+            return
+        if playback.repeat:
+            self._panic(sorted(section.note_channels))
+            self._start_section(playback.repeat)
+        else:
+            self._panic()
+            self._finish_playback(completed=True)
 
     def _run(self):
         while not self.shutdown.is_set():
@@ -281,22 +381,15 @@ class Engine(QObject):
             try:
                 if self.commands.empty():
                     self._poll()
-                if self.playing and not self.cancel.is_set():
-                    elapsed=time.monotonic()-self.play_start
-                    for _ in range(128):
-                        if (not self.schedule or self.schedule[0][0] > elapsed
-                                or self.cancel.is_set() or self.shutdown.is_set()):
-                            break
-                        _,order,port,raw=heapq.heappop(self.schedule)
-                        self._send(raw,port)
-                    if not self.schedule:
-                        self.playing=False;self._panic();self.finished.emit('再生完了',{})
+                if self.playing:
+                    self._advance_playback()
                 try:command=self.commands.get(timeout=.003);kind,payload=command[:2]
                 except queue.Empty:continue
                 command_started=time.monotonic()
                 self.diagnose('command_started',kind=kind,command_id=command[3] if len(command)>3 else None,
                               queue_wait_ms=(command_started-command[2])*1000 if len(command)>2 else None)
                 if kind=='open':
+                    self._finish_playback()
                     if self.transport:self.transport.close()
                     inputs,outputs,*selection=payload
                     self.transport=Transport(diagnostics=self.diagnostics);self.transport.open(inputs,outputs)
@@ -307,17 +400,17 @@ class Engine(QObject):
                         self._send(request((1,0,0)))
                 elif kind=='close':
                     self.diagnose('midi_disconnected')
-                    self.playing=False;self.schedule.clear()
+                    self._finish_playback()
                     if self.transport:self.transport.close()
                     self.transport=None;self.connected=False;self.connection.emit(False)
-                elif kind=='read':
+                elif kind in ('read','read_backup'):
                     if self.playing:
-                        self.playing=False;self.schedule.clear();self._panic()
+                        self._finish_playback();self._panic()
                         self.diagnose('play_stopped_for_read')
                         self.activity.emit('本体取得のため、このアプリのMIDI再生を停止しました。')
-                    self._read(*payload)
+                    self._read(*payload,verify=kind=='read_backup')
                 elif kind=='xg_reset':
-                    self.playing=False;self.schedule.clear();self.cancel.clear();self._panic()
+                    self._finish_playback();self.cancel.clear();self._panic()
                     self._send(bytes.fromhex('F0 43 10 4C 00 00 7E 00 F7'))
                     self.effect_types.clear();self.reset_applied.emit();self.diagnose('xg_reset_sent')
                     if payload:
@@ -328,21 +421,23 @@ class Engine(QObject):
                 elif kind=='send':
                     self._send_batch(*payload)
                 elif kind=='send_set':
+                    if self.playing:self._finish_playback();self._panic()
                     messages,blocks=payload
-                    backup=self._read(blocks,'送信前バックアップ',False,retry=True)
+                    backup=self._read(blocks,'送信前バックアップ',False,verify=True)
                     if backup['cancelled']:continue
-                    if not backup['count'] or backup['missing']:
-                        raise RuntimeError('送信前のバックアップに未取得項目があるため、一括送信を停止しました。接続と機種を確認してください。')
-                    self._send_batch(messages,'セット送信・読み戻し照合',.15)
-                elif kind=='play':
-                    self.cancel.clear();self.schedule=list(payload);heapq.heapify(self.schedule)
-                    self.play_start=time.monotonic();self.playing=True
+                    if not backup['verified']:
+                        raise RuntimeError('送信前に本体設定を照合できなかったため、一括送信を停止しました。')
+                    self._send_batch(messages,'セット送信・読み戻し照合',.15,verify=True)
+                elif kind=='play' and payload.token==self._requested_playback:
+                    if self.playing:self._finish_playback();self._panic()
+                    self.cancel.clear();self._playback=payload
+                    self._start_section(payload.first)
                 elif kind=='stop':
-                    self.playing=False;self.schedule.clear();self._panic()
+                    self._finish_playback();self._panic()
                 elif kind=='panic':self._panic()
             except Exception as exc:
                 self.diagnose('engine_error',command=command[0] if command else None,error=str(exc),traceback=traceback.format_exc())
-                self.failed.emit(str(exc));self.playing=False;self.schedule.clear()
+                self._finish_playback();self.failed.emit(str(exc))
                 if command and command[0]=='open':
                     self.connected=False;self.connection.emit(False)
             finally:
@@ -352,47 +447,6 @@ class Engine(QObject):
     def close(self):
         self.cancel.set();self.shutdown.set()
         if self._thread:self._thread.join(timeout=4)
-
-
-def load_midi(path,keep_setup=True,*,allow_tg300b=False,allow_lcd=False):
-    mido=midi_library()
-    file=load_smf_file(path)
-    events=[];order=0
-    for track in file.tracks:
-        tick=0;port=0
-        for msg in track:
-            tick+=msg.time
-            if msg.type=='midi_port':
-                port=msg.port
-                if not 0<=port<4:raise ValueError(f'ポート{port+1}が含まれています。A～DのSMFに対応します。')
-            elif msg.type=='set_tempo':events.append((tick,order,-1,msg.tempo))
-            elif not msg.is_meta:
-                raw=bytes(msg.bytes())
-                if msg.type=='sysex':
-                    if not keep_setup and not allow_lcd:continue
-                    yamaha = len(raw) > 7 and raw[1] == 0x43 and raw[3] in (0x4C, 0x49, 0x44)
-                    display = (yamaha and raw[2] & 0xF0 == 0x10 and raw[3] == 0x4C
-                               and raw[4] in (0x06, 0x07))
-                    if display:
-                        if not allow_lcd or not is_lcd_packet(parse(raw)):continue
-                    else:
-                        if not keep_setup:continue
-                        standard=raw in (bytes.fromhex('F0 7E 7F 09 01 F7'),bytes.fromhex('F0 7E 7F 09 03 F7'))
-                        packet=parse(raw) if yamaha else None
-                        xg_reset = (packet is not None and packet.model == 0x4C
-                                    and not packet.bulk and packet.address == (0, 0, 0x7E)
-                                    and packet.data == b'\x00')
-                        gs_reset=allow_tg300b and raw==TG300B_SYSTEM_ON
-                        if not (standard or xg_reset or gs_reset or is_setup_packet(packet)):continue
-                if not keep_setup and (msg.type=='program_change' or (msg.type=='control_change' and msg.control in (0,32,5,6,38,7,10,65,71,72,73,74,75,76,77,78,84,91,93,94,96,97,98,99,100,101))):continue
-                events.append((tick,order,port,raw))
-            order+=1
-    events.sort(key=lambda x:(x[0],x[1]));tempo=500000;last_tick=0;seconds=0;result=[]
-    for tick,order,port,raw in events:
-        seconds+=mido.tick2second(tick-last_tick,file.ticks_per_beat,tempo);last_tick=tick
-        if port==-1:tempo=raw
-        else:result.append((seconds,order,port,raw))
-    return result
 
 
 def write_midi(path,messages):

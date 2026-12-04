@@ -61,6 +61,11 @@ QToolTip { background:@raised@;color:@text@;border:1px solid @border@;padding:5p
 QPushButton { background:@surface@;border:1px solid @border@;border-radius:6px;padding:8px 12px;min-height:17px; }
 QPushButton:hover { background:@hover@;border-color:@accent_ink@; }
 QPushButton:pressed,QPushButton:checked { background:@selection@; }
+QPushButton#midiLoop:checked { background:@accent@;color:@accent_text@;border-color:@accent@; }
+QSlider#midiBarSlider::groove:horizontal { background:@border@;height:5px;border-radius:2px; }
+QSlider#midiBarSlider::sub-page:horizontal { background:@accent_ink@;border-radius:2px; }
+QSlider#midiBarSlider::handle:horizontal { width:14px;margin:-5px 0;background:@accent@;border:1px solid @accent_ink@;border-radius:5px; }
+QSlider#midiBarSlider::handle:disabled { background:@border@;border-color:@border@; }
 QPushButton[primary="true"] { background:@accent@;color:@accent_text@;border-color:@accent@;font-weight:700; }
 QPushButton[primary="true"]:hover { background:@accent_hover@; }
 QPushButton[primary="true"]:pressed { background:@accent_pressed@; }

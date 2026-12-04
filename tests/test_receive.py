@@ -63,7 +63,9 @@ class ReceiveTests(unittest.TestCase):
         self.assertEqual(result['timings']['retry_wait_s'],0.)
         self.assertEqual(self.e.transport.counts,{ADDRESS:1,other_address:1})
         self.assertLess(self.clock.now-100.,.01)
-        self.assertEqual(Path(result['backup']).read_bytes(),good)
+        self.assertEqual(result['backup'],'')
+        self.assertEqual(Path(result['capture']).parent.name,'logs')
+        self.assertEqual(Path(result['capture']).read_bytes(),good)
         rows=self.trace(result)
         rx=[r for r in rows if r['event']=='rx']
         self.assertEqual([r['valid'] for r in rx],[False,True])
@@ -72,12 +74,13 @@ class ReceiveTests(unittest.TestCase):
 
     def test_pre_write_backup_keeps_final_recovery_pass(self):
         self.e.transport=ReadTransport(lambda addr,n:[BAD if n<=3 else GOOD])
-        result=self.e._read([(0x4c,ADDRESS)],'送信前バックアップ',False,retry=True)
+        result=self.e._read([(0x4c,ADDRESS)],'送信前バックアップ',False,verify=True)
         self.assertEqual(result['missing'],[])
         self.assertEqual(result['count'],1)
         self.assertEqual(result['invalid'],3)
         self.assertEqual(result['retry_requests'],3)
-        self.assertEqual(len(self.e.transport.sent),4)
+        self.assertEqual(len(self.e.transport.sent),5)
+        self.assertTrue(result['verified'])
         self.assertEqual(self.received,[])
         self.assertEqual(Path(result['backup']).read_bytes(),GOOD)
 
@@ -95,7 +98,7 @@ class ReceiveTests(unittest.TestCase):
             self.e._run()
         send_batch.assert_not_called()
         self.assertEqual(len(errors),1)
-        self.assertIn('バックアップに未取得項目',errors[0])
+        self.assertIn('照合できなかった',errors[0])
         self.assertEqual(transport.counts,{ADDRESS:5})
 
     def test_corrupt_manufacturer_is_recorded_without_repairing_or_retrying(self):
@@ -123,8 +126,30 @@ class ReceiveTests(unittest.TestCase):
 
     def test_notify_false_keeps_session_untouched_but_creates_backup(self):
         self.e.transport=ReadTransport(lambda addr,n:[GOOD])
-        result=self.e._read([(0x4c,ADDRESS)],'送信前バックアップ',False)
+        result=self.e._read([(0x4c,ADDRESS)],'送信前バックアップ',False,verify=True)
         self.assertEqual(self.received,[]);self.assertEqual(result['count'],1)
+        self.assertEqual(self.e.transport.counts,{ADDRESS:2})
+        self.assertTrue(result['verified'])
+
+    def test_two_valid_but_different_replies_cannot_make_a_backup(self):
+        different=bulk(ADDRESS,[0,0,*([64]*14)])
+        self.assertEqual(different[-2],GOOD[-2])
+        self.e.transport=ReadTransport(lambda addr,n:[GOOD if n==1 else different])
+        result=self.e._read([(0x4c,ADDRESS)],'本体設定の退避',verify=True)
+        self.assertEqual(self.e.transport.counts,{ADDRESS:2})
+        self.assertEqual(self.received,[])
+        self.assertFalse(result['verified'])
+        self.assertEqual(result['missing'],[[0x4c,list(ADDRESS)]])
+        self.assertEqual(result['backup'],'')
+        self.assertFalse((Path(self.folder.name)/'backups').exists())
+
+    def test_missing_effect_type_does_not_trigger_extra_queries_during_sync(self):
+        base=(3,1,0)
+        wide=(3,1,0x30)
+        self.e.transport=ReadTransport(lambda addr,n:[])
+        result=self.read([(0x4c,base),(0x4c,wide,True)])
+        self.assertEqual(self.e.transport.counts,{base:1})
+        self.assertEqual(result['missing'],[[0x4c,list(base)]])
 
     def test_cancel_during_wait_stops_the_read(self):
         self.e.transport=ReadTransport(lambda addr,n:[])
@@ -176,7 +201,7 @@ class ReceiveTests(unittest.TestCase):
         self.assertEqual(result['retry_requests'],0)
         self.assertEqual(self.e.transport.counts,{ADDRESS:1,other_address:1})
         self.assertEqual(self.received,[GOOD,other])
-        self.assertEqual(split_sysex(Path(result['backup']).read_bytes()),[GOOD,other])
+        self.assertEqual(split_sysex(Path(result['capture']).read_bytes()),[GOOD,other])
 
     def test_worker_reset_orders_panic_reset_wait_and_read_without_real_midi(self):
         class Fake:

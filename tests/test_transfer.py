@@ -92,6 +92,19 @@ class TransferTests(unittest.TestCase):
             self.assertEqual(len(e.transport.sent),2);self.assertEqual(e.transport.sent[1][2],0x20)
             e.close()
 
+    def test_set_restore_checks_two_replies_without_sending_the_write_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            e=Engine(directory,start_worker=False);e.transport=FakeTransport();e.connected=True
+            raw=bulk((8,0,0),[2,0,0,0])
+            received=[]
+            e.received.connect(received.append)
+            with patch('kp_mu_editor.engine.time.sleep'):
+                e._send_batch([(0,raw)],'test restore',.003,verify=True)
+            self.assertEqual(e.transport.sent[0],raw)
+            self.assertEqual([message[2] for message in e.transport.sent],[0,0x20,0x20])
+            self.assertEqual(received,[raw])
+            e.close()
+
     def test_lost_reply_stops_before_next_write(self):
         with tempfile.TemporaryDirectory() as directory:
             e=Engine(directory,start_worker=False);e.transport=FakeTransport(False);e.connected=True

@@ -102,7 +102,10 @@ class Session:
 
     def origin(self, param,index=0,drum_set=None):
         addr=param.address(index) if drum_set is None else (0x30+drum_set,index,param.low)
-        return self.origins.get((param.model,*addr),'未取得 / 初期値候補')
+        origin=self.origins.get((param.model,*addr),'未取得 / 初期値候補')
+        if any((param.model,*addr[:2],addr[2]+i) in self.dirty for i in range(param.size)):
+            return origin+' · 実機値未確認'
+        return origin
 
     def snapshot(self):
         return (dict(self.memory),dict(self.origins),set(self.dirty),dict(self.blocks),dict(self.fields))
@@ -116,8 +119,11 @@ class Session:
         source=self.redo_stack if redo else self.undo_stack
         target=self.undo_stack if redo else self.redo_stack
         if not source:return None
-        label,snapshot=source.pop(); target.append((label,self.snapshot()))
+        label,snapshot=source.pop()
+        previous=self.snapshot()
+        target.append((label,previous))
         self.memory,self.origins,self.dirty,self.blocks,self.fields=snapshot
+        self.dirty.update(key for key,value in self.memory.items() if previous[0].get(key)!=value)
         return label
 
     def put(self, model,address,data,origin='編集済み',dirty=True):
@@ -151,7 +157,7 @@ class Session:
         self.put(param.model,addr,raw,origin)
         return change(addr,raw,model=param.model)
 
-    def receive(self, raw, origin='本体から取得'):
+    def receive(self, raw, origin='本体から取得', *, preserve_edits=True):
         packet=parse(raw)
         if packet is None:return None
         if packet.model not in (0x4c,0x49,0x44) or is_lcd_packet(packet):return None
@@ -160,11 +166,37 @@ class Session:
             # An unsupported individual change must not alter a reserved byte
             # in a valid dump that may later be restored to the device.
             return None
-        self.put(packet.model,packet.address,packet.data,origin,False)
-        for i in range(len(packet.data)):
-            self.dirty.discard((packet.model,packet.address[0],packet.address[1],packet.address[2]+i))
+        prefix=(packet.model,*packet.address[:2])
+        start=packet.address[2]
+        end=start+len(packet.data)
+        if end>128:
+            raise ValueError('パラメーターデータが不正です。')
+
+        keys=[(*prefix,low) for low in range(start,end)]
+        pending_keys=self.dirty.intersection(keys) if preserve_edits else set()
+        held={key for key,value in zip(keys,packet.data)
+              if key in pending_keys and self.memory[key]!=value}
+        if pending_keys:
+            for low in range(end):
+                field=(*prefix,low)
+                size=self.fields.get(field,0)
+                if size<2 or low+size<=start:
+                    continue
+                field_keys=[(*prefix,n) for n in range(low,low+size)]
+                if pending_keys.isdisjoint(field_keys):
+                    continue
+                complete=start<=low and low+size<=end
+                if not complete or packet.data[low-start:low-start+size]!=self.get_bytes(packet.model,field[1:],size):
+                    # Only a matching read of the whole field confirms an edit.
+                    held.update(field_keys)
+        for key,value in zip(keys,packet.data):
+            if key in held:
+                continue
+            self.memory[key]=value
+            self.origins[key]=origin
+            self.dirty.discard(key)
         if packet.bulk:self.blocks[(packet.model,*packet.address)]=len(packet.data)
-        elif packet.data:self.fields[(packet.model,*packet.address)]=len(packet.data)
+        elif packet.data and not held:self.fields[(packet.model,*packet.address)]=len(packet.data)
         return packet
 
     def invalidate_drums(self, setup):
@@ -242,7 +274,8 @@ class Session:
                 'saved':datetime.now().astimezone().isoformat(),'metadata':dict(self.metadata),
                 'memory':[[*key,value] for key,value in sorted(self.memory.items())],
                 'blocks':[[*key,value] for key,value in sorted(self.blocks.items())],
-                'fields':[[*key,value] for key,value in sorted(self.fields.items())]}
+                'fields':[[*key,value] for key,value in sorted(self.fields.items())],
+                'unconfirmed':[list(key) for key in sorted(self.dirty)]}
         
 
     def save(self,path):
@@ -255,7 +288,7 @@ class Session:
         if (not isinstance(obj, dict) or obj.get('format') != FORMAT
                 or not isinstance(obj.get('model'), str) or obj['model'] not in PROFILES):
             raise ValueError('対応するMU設定ファイルではありません。')
-        for key in ('memory', 'blocks', 'fields'):
+        for key in ('memory', 'blocks', 'fields', 'unconfirmed'):
             rows = obj.get(key, [])
             if not isinstance(rows, list) or len(rows) > MAX_SET_ROWS:
                 raise ValueError('設定データが不正です。')
@@ -278,6 +311,11 @@ class Session:
             model,h,m,l,size=row
             if not 1<=size<=128 or not 0<=l<128 or l+size>128 or session.get_bytes(model,(h,m,l),size) is None:raise ValueError('フィールドサイズが不正です。')
             session.fields[(model,h,m,l)]=size
+        for row in obj.get('unconfirmed',[]):
+            if (not isinstance(row,list) or len(row)!=4 or any(type(x) is not int for x in row)
+                    or tuple(row) not in session.memory):
+                raise ValueError('設定データが不正です。')
+            session.dirty.add(tuple(row))
         meta=obj.get('metadata',{})
         if not isinstance(meta, dict):
             raise ValueError('設定データが不正です。')
@@ -299,5 +337,5 @@ class Session:
                 raise ValueError('設定として取り込めないSysExアドレスです。')
             validated.append(raw)
         self.checkpoint('SysExを取り込み')
-        for raw in validated:self.receive(raw,'SysExから読込')
+        for raw in validated:self.receive(raw,'SysExから読込',preserve_edits=False)
         return len(validated)

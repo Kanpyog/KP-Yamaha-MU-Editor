@@ -2,7 +2,7 @@
 
 [日本語](README.md)
 
-![KP YAMAHA MU Editor screenshot](images/kp_yamaha_mu_editor.jpg)
+![Part editing and A–B looping in KP YAMAHA MU Editor v1.2.3](images/kp_yamaha_mu_editor.jpg)
 
 ## Overview
 
@@ -29,7 +29,8 @@ This is a standalone MIDI editor and controller for operating Yamaha's “MU Ser
 
 - Edit part voices, volume, pan, filters, and envelopes, and switch between the Basic and Native voice maps on supported models.
 - Edit insertion effects, Multi EQ, and per-note drum settings.
-- Find voices by name or `Program-MSB-LSB`, layer parts, audition sounds on the keyboard, and play SMF files.
+- Find voices by name or `Program-MSB-LSB`, layer parts, and audition sounds on the keyboard.
+- Play SMF files with bar-by-bar seeking, A–B looping, and Space to play or stop.
 - Read and send device settings, save MU sets, SysEx, and SMF Format 1 files, and copy the last SysEx message sent.
 - Edit and send LCD text and 16×16 bitmaps, and embed them in MIDI files (model support based on documentation and untested on hardware).
 - Switch between Japanese and English and between light and dark themes.
@@ -40,7 +41,7 @@ This is a standalone MIDI editor and controller for operating Yamaha's “MU Ser
 2. Start `KP_YAMAHA_MUeditor.exe` in the extracted folder and select your model at the top of the window.
 3. Click **Connect** and select the MU MIDI input and outputs. If the read does not start automatically, choose **Read from device**.
 
-Edits are sent to the MU immediately while connected. To keep a copy of the current settings, read them from the device and save them as an MU set before editing.
+Edits are sent to the MU immediately while connected. To keep a copy of the current settings, choose **Verify and back up all settings** in the connection tab of Preferences before editing.
 
 ## Documentation
 

@@ -1,7 +1,7 @@
 from PySide6.QtCore import Qt,Signal,QPointF,QObject
 from PySide6.QtGui import QColor,QPainter,QPen,QPainterPath
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QSpinBox,
- QComboBox,QFormLayout,QScrollArea,QTabWidget,QStyledItemDelegate,QAbstractItemView,QTableWidget,QSizePolicy,QGridLayout,QDialog,QDialogButtonBox,QLayout)
+ QComboBox,QFormLayout,QScrollArea,QTabWidget,QStyledItemDelegate,QAbstractItemView,QTableWidget,QSizePolicy,QGridLayout,QDialog,QDialogButtonBox,QLayout,QSlider,QStyle,QStyleOptionSlider)
 
 from .theme import colors,style_widget,CELL_THEME_ROLE
 from .i18n import (tr,QLabel,QPushButton,QSpinBox,QComboBox,QFormLayout,QTabWidget,QTableWidget,QDialog)
@@ -48,6 +48,40 @@ def style_cell(cell,session,param,index=0,drum_set=None):
     unknown=origin.startswith('未取得');cell.setData(CELL_THEME_ROLE,(modified,unknown))
     cell.setForeground(QColor(colors()['modified' if modified else 'unknown' if unknown else 'text']))
     cell.setToolTip(f'{origin}\n起動時の値: {param.display(session.default_value(param,index,drum_set))}\n上下ドラッグで変更（Shift:細かく / Ctrl:速く）')
+
+class MeasureSlider(QSlider):
+    def __init__(self):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setObjectName('midiBarSlider')
+        self.setTracking(False)
+        self.setPageStep(1)
+        self.setMinimumHeight(25)
+        self.markers = (None, None)
+
+    def set_markers(self, a, b):
+        self.markers = (a, b)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.markers == (None, None):
+            return
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        style = self.style()
+        groove = style.subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderGroove, self)
+        handle = style.subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, self)
+        span = max(0, groove.width() - handle.width())
+        painter = QPainter(self)
+        palette = colors()
+        for mark, raised, color in zip(self.markers, (True, False), (palette['accent_ink'], palette['graph_eg'])):
+            if mark is None:
+                continue
+            position = QStyle.sliderPositionFromValue(self.minimum(), self.maximum(), mark, span, option.upsideDown)
+            x = groove.left() + handle.width() // 2 + position
+            y = groove.top() - 6 if raised else groove.bottom() + 1
+            painter.fillRect(x - 1, y, 3, 5, QColor(color))
+
 
 class DragSpinBox(QSpinBox):
     """Editable by typing, wheel or vertical drag, including the text area."""

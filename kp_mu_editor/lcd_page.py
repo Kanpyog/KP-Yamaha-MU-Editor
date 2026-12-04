@@ -215,5 +215,5 @@ class LCDPage(QWidget):
         except (OSError, ValueError, EOFError, RuntimeError) as exc:
             app.error(str(exc))
             return
-        app.select_midi_file(destination)
-        app.status("LCD表示を組み込んだMIDIを選択しました。")
+        if app.select_midi_file(destination):
+            app.status("LCD表示を組み込んだMIDIを選択しました。")

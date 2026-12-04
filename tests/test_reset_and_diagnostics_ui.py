@@ -1,5 +1,5 @@
 """Reset confirmation, saved snapshot and diagnostic preferences, without hardware."""
-import json,tempfile,time,unittest,zipfile
+import json,os,tempfile,time,unittest,zipfile
 from pathlib import Path
 from unittest.mock import patch
 from PySide6.QtCore import QCoreApplication,QEvent
@@ -82,6 +82,41 @@ class ResetUiTests(unittest.TestCase):
                 w.session=Session(model)
                 w.settings.refresh()
                 self.assertEqual(set(w.settings.system.controls),expected)
+
+    def test_immediate_edit_is_sent_and_kept_when_readback_differs(self):
+        w=self.w
+        volume=PART_BY_KEY['volume']
+        with patch.object(w.engine,'send') as send:
+            w.edit(volume,82,0)
+            send.assert_called_once_with([(0,change(volume.address(),[82]))],volume.label,interval=.005)
+        w.on_received(change(volume.address(),[45]));w.refresh()
+        self.assertEqual(w.session.get(volume),82)
+        self.assertFalse(w.unconfirmed_label.isHidden())
+        self.assertEqual(w.unconfirmed_label.text(),'実機値未確認')
+        w.on_received(change(volume.address(),[82]));w.refresh()
+        self.assertTrue(w.unconfirmed_label.isHidden())
+
+    def test_explicit_device_backup_uses_verification_command(self):
+        w=self.w
+        with patch.object(w.engine,'submit') as submit:
+            w.back_up_device()
+            submit.assert_called_once_with('read_backup',(read_blocks(w.session.profile),'本体設定の退避'))
+
+    def test_windows_midi_button_uses_official_guide_when_repair_app_is_absent(self):
+        w=self.w
+        with patch.dict(os.environ,{'APPDATA':str(self.root),'ProgramData':str(self.root)}),patch('kp_mu_editor.pages.QDesktopServices.openUrl',return_value=True) as open_url:
+            w.settings.windows_midi_button.click()
+        self.assertEqual(open_url.call_args.args[0].toString(),'https://microsoft.github.io/MIDI/kb/how-to-change-api-mode/')
+
+    def test_windows_midi_button_opens_installed_repair_shortcut(self):
+        w=self.w
+        programs=self.root/'Microsoft'/'Windows'/'Start Menu'/'Programs'
+        programs.mkdir(parents=True)
+        link=programs/'Windows MIDI Troubleshooting and Repair.lnk'
+        link.touch()
+        with patch.dict(os.environ,{'APPDATA':str(self.root),'ProgramData':str(self.root)}),patch('kp_mu_editor.pages.QDesktopServices.openUrl',return_value=True) as open_url:
+            w.settings.windows_midi_button.click()
+        self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()),link)
 
     def test_backup_failure_stops_reset(self):
         with patch('kp_mu_editor.app.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes),patch.object(self.w.session,'save',side_effect=OSError('disk full')),patch.object(self.w.engine,'reset_xg') as call:

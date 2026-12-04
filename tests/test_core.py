@@ -81,6 +81,46 @@ class SessionTests(unittest.TestCase):
         s=Session();s.receive(p.bulk((0x30,38,0),bytes([64]*16)));s.receive(p.bulk((8,9,0),bytes([0]*41)))
         messages=s.export_messages();self.assertEqual(p.parse(messages[0]).address,(8,9,0));self.assertEqual(p.parse(messages[-1]).address,(0x30,38,0))
 
+    def test_mismatched_read_preserves_the_edit_until_matched(self):
+        s=Session()
+        volume=PART_BY_KEY['volume']
+        s.set(volume,82)
+        s.receive(p.bulk((8,0,0x0b),[61,64,65]))
+        self.assertEqual(s.get(volume),82)
+        self.assertEqual(s.get_bytes(0x4c,(8,0,0x0c),2),bytes([64,65]))
+        self.assertIn('実機値未確認',s.origin(volume))
+        s.receive(p.change((8,0,0x0b),[82]))
+        self.assertEqual(s.get(volume),82)
+        self.assertFalse(s.dirty)
+        self.assertEqual(s.origin(volume),'本体から取得')
+
+    def test_multibyte_edit_requires_a_complete_matching_reply(self):
+        s=Session()
+        detune=PART_BY_KEY['detune']
+        sent=p.parse(s.set(detune,129))
+        s.receive(p.change(sent.address,sent.data[:1]))
+        self.assertEqual(len(s.dirty),2)
+        s.receive(p.change(sent.address,[sent.data[0],2]))
+        self.assertEqual(s.get(detune),129)
+        self.assertEqual(len(s.dirty),2)
+        s.receive(p.change(sent.address,sent.data))
+        self.assertFalse(s.dirty)
+
+    def test_unconfirmed_edit_survives_save_and_explicit_import_can_replace_it(self):
+        s=Session()
+        volume=PART_BY_KEY['volume']
+        s.set(volume,82)
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'unconfirmed.mu.json'
+            s.save(path)
+            s=Session.load(path)
+        self.assertIn('実機値未確認',s.origin(volume))
+        s.receive(p.change(volume.address(),[55]))
+        self.assertEqual(s.get(volume),82)
+        s.import_sysex(p.change(volume.address(),[55]))
+        self.assertEqual(s.get(volume),55)
+        self.assertFalse(s.dirty)
+
     def test_import_transaction(self):
         s=Session();s.set(PART_BY_KEY['volume'],90)
         before=dict(s.memory)

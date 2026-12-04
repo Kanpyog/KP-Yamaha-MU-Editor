@@ -13,6 +13,7 @@ from .schema import PROFILES,PART_BY_KEY,part_params,read_blocks,setup_read_bloc
 from .protocol import change,cc,parse,encode,TG300B_SYSTEM_ON
 from .catalog import Catalog
 from .engine import Engine,load_midi,write_midi
+from .playback import MidiSong
 from .smf import embed_lcd_midi
 from .widgets import button,label,GESTURES,value_style,DragSpinBox as QSpinBox
 from .pages import Mixer,Voices,Parts,Drums,Effects,Layers,Library,Settings
@@ -33,6 +34,8 @@ class MainWindow(QMainWindow):
         self.session=Session();self.catalog=Catalog();self.selected_part=0;self.unsaved=False
         self.muted=set();self.soloed=set();self.solo_original={};self.part_clipboard=None;self.cell_clipboard=[]
         self.detected_name='';self.a_snapshot=None;self.refresh_pending=False;self.midi_file=None
+        self._midi_song=None;self._midi_schedule=None;self._midi_markers=[None,None]
+        self._playback_serial=0;self._playback_id=None
         self._master_model=None;self._gesture_active=False;self._gesture_checkpoint=False
         self.favorites=set();self.learn_map={};self.preferences={};self.load_preferences()
         self.language=self.preferences.get('language','ja')
@@ -156,6 +159,7 @@ class MainWindow(QMainWindow):
             self._last_heartbeat=now
             self.diagnostics.record('ui_heartbeat',detail=True,page=self.stack.currentIndex(),connected=self.engine.connected,playing=self.engine.playing)
             if self.preferences_dialog.isVisible():self.settings.refresh_diagnostics()
+        self.update_midi_cursor()
         if self.refresh_pending:self.refresh_pending=False;self.refresh()
 
     def refresh(self):
@@ -168,6 +172,7 @@ class MainWindow(QMainWindow):
         self.part_voice.setText(self.voice_name(self.selected_part))
         self.part_voice.setToolTip(self.part_voice.text())
         self.detected_label.setText('検出した本体：'+(self.detected_name or '未検出'))
+        self.unconfirmed_label.setVisible(bool(self.session.dirty))
         mapping=self.session.get(self.voice_map_param()) if p.generation>=4 else 0
         self.voice_map.blockSignals(True);self.voice_map.setCurrentIndex(self.voice_map.findData(mapping));self.voice_map.setEnabled(not self._reset_pending and p.generation>=4 and self.session.mode in ('XG','Performance'));self.voice_map.blockSignals(False)
         value_style(self.voice_map,mapping!=1 and p.generation>=4,False)
@@ -356,6 +361,7 @@ class MainWindow(QMainWindow):
         if self.a_snapshot is None:self.store_a();return
         previous=self.session.snapshot();self.session.checkpoint('A/B比較')
         self.session.memory,self.session.origins,self.session.dirty,self.session.blocks,self.session.fields=self.a_snapshot
+        self.session.dirty.update(key for key,value in self.session.memory.items() if previous[0].get(key)!=value)
         self.a_snapshot=previous;self.mark_changed();self.refresh()
         if self.can_send():self.send_messages([(0,x) for x in self.session.export_messages()],'A/B比較')
 
@@ -434,7 +440,7 @@ class MainWindow(QMainWindow):
         try:self.session.save(path)
         except Exception as exc:self.error('初期化前のPC設定を退避できないため停止しました：'+str(exc));return
         self.diagnostics.record('xg_reset_requested',model=self.session.profile.name,snapshot=str(path),known_bytes=len(self.session.memory))
-        self.loop.setChecked(False);self.set_reset_busy(True)
+        self.clear_midi_playback();self.set_reset_busy(True)
         blocks=read_blocks(self.session.profile)
         self.engine.reset_xg(blocks)
         self.status('XG RESET後、本体から再取得します…' if blocks else 'XG RESETを送信中…')
@@ -459,7 +465,7 @@ class MainWindow(QMainWindow):
                 Param('master_tune','Master Tune（0.1 cent）',0,minimum=28 if old else 0,maximum=228 if old else 2047,default=128 if old else 1024,offset=128 if old else 1024,size=2 if old else 4,nibble=True,high=0,model=model)]
 
     def all_notes_off(self):
-        self.loop.setChecked(False)
+        self.clear_midi_playback()
         for key in self.keyboard_keys:key.setProperty('held_note',None)
         if self.engine.connected:self.engine.stop();self.status('全チャンネルにAll Notes Offを送信しました。')
         else:self.status('All Notes Off：MIDI未接続です。')
@@ -552,19 +558,21 @@ class MainWindow(QMainWindow):
         self.connect_button.setText('接続解除' if connected else '接続')
         self.connection_label.setText('MIDI接続中：変更を即時送信' if connected else '未接続')
         if not connected:
+            self.clear_midi_playback()
             self.detected_name=''
             if self._reset_pending:self.set_reset_busy(False)
         elif self.session.profile.supports_readback and not self.session.memory:self.read_all()
         self.refresh_pending=True
 
-    def read_addresses(self,addresses,label_text,preserve_live=False):
+    def read_addresses(self,addresses,label_text,*,verify=False):
         if self._reset_pending:self.status('XG RESETと再取得の完了を待ってください。');return
         if not self.engine.connected:self.status('本体から取得するにはMIDI接続が必要です。');return
         if not self.device_matches():self.error('検出した本体と選択機種が異なります。機種を確認してください。');return
         if not self.session.profile.supports_readback:self.status('この機種はMIDIで設定を返信できません。');return
         if not addresses:self.status('取得できる設定がありません。');return
-        if self.engine.playing:self.engine.stop()
-        self.engine.submit('read',(addresses,label_text));self.status(label_text+'中…')
+        self.clear_midi_playback()
+        self.engine.submit('read_backup' if verify else 'read',(addresses,label_text))
+        self.status(label_text+'中…')
 
     def choose_setup_scope(self,title,prompt):
         labels={
@@ -588,6 +596,10 @@ class MainWindow(QMainWindow):
             self.read_addresses(setup_read_blocks(self.session.profile,scope),labels[scope])
 
     def read_all(self):self.read_addresses(read_blocks(self.session.profile),'全設定取得')
+
+    def back_up_device(self):
+        self.read_addresses(read_blocks(self.session.profile),'本体設定の退避',verify=True)
+
     def read_part(self):
         n=self.selected_part
         if self.session.profile.native5:n=next(p for p in part_params(self.session.profile) if p.key=='receive').address(n)[1]
@@ -603,6 +615,7 @@ class MainWindow(QMainWindow):
         if scope is None:return
         messages=self.session.export_messages(scope)
         if not messages:self.status('選択した範囲に送信する設定がありません。');return
+        self.clear_midi_playback()
         self.engine.submit('send_set',([(0,raw) for raw in messages],setup_read_blocks(self.session.profile,scope)))
 
     def on_received(self,raw):
@@ -635,51 +648,160 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(True);self.progress.setRange(0,max(1,total));self.progress.setValue(current);self.status(f'{text}  {current:,}/{total:,}')
 
     def on_finished(self,text,details):
+        if text in ('再生完了','再生停止'):
+            playback_id=details.get('playback_id')
+            if playback_id is not None:
+                if playback_id!=self._playback_id:return
+                self.clear_midi_playback()
+            if text=='再生完了':
+                self.status(text)
+                if self.session.profile.tg300b_catalog and self.session.mode=='TG300B' and self.keep_setup.isChecked():
+                    self.read_addresses([(0x4c,(8,part,0)) for part in range(self.session.profile.parts)],'パート取得')
+            return
         if text in ('XG初期化後取得','XG初期化'):self.set_reset_busy(False)
         self.progress.setVisible(False)
         if text=='XG初期化':
             self.status('XG RESETを送信しました。')
+        elif text=='本体設定の退避':
+            self.refresh_pending=True;self.recovery_timer.start()
+            if details.get('cancelled'):
+                self.status('本体設定の退避を中断しました。')
+            elif details.get('verified'):
+                self.status(f'本体の設定を照合して保存しました：{details["backup"]}')
+            else:
+                self.status('照合できなかった設定があるため、本体設定の退避を中止しました。')
+            self.log('READ SUMMARY '+json.dumps(details,ensure_ascii=False))
         elif '取得' in text:
             self.refresh_pending=True;self.recovery_timer.start()
             missing=details.get('missing',[])
             suffix=f' / 未取得 {len(missing)}件（前回値または初期値が残ります）' if missing else ''
             if details.get('cancelled'):suffix+=' / 中断'
+            if self.session.dirty:suffix+=' / 実機値未確認'
             if details.get('elapsed_s') is not None:suffix+=f' / {details["elapsed_s"]:.1f}秒'
             self.status(f'{text}：{details.get("count",0):,}ブロック取得'+suffix)
             self.log('READ SUMMARY '+json.dumps(details,ensure_ascii=False))
             if missing:self.log('UNREAD BLOCKS '+json.dumps(missing))
         elif text=='LCD表示の送信':
             self.status('LCD表示の送信を中断しました。' if details.get('cancelled') else 'LCD表示データを送信しました。')
-        elif text=='再生完了':
-            if self.loop.isChecked():self.play()
-            elif self.session.profile.tg300b_catalog and self.session.mode=='TG300B' and self.keep_setup.isChecked():
-                self.read_addresses([(0x4c,(8,part,0)) for part in range(self.session.profile.parts)],'パート取得')
 
     def open_midi(self):
         path,_=QFileDialog.getOpenFileName(self,'MIDIファイルを開く',str(self.data_dir),'MIDI (*.mid *.midi)')
         if path:self.select_midi_file(path)
 
     def select_midi_file(self,path):
-        self.midi_file=str(path)
+        started=time.perf_counter()
+        try:
+            song=MidiSong(path)
+            if song.measures>2_147_483_647:
+                raise ValueError('MIDIファイルの小節数が多すぎます。')
+            size=Path(path).stat().st_size
+        except Exception as exc:
+            self.diagnostics.record('midi_file_load_error',filename=Path(path).name,error=str(exc),traceback=traceback.format_exc())
+            self.error(str(exc))
+            return False
+
+        if self._playback_id is not None:self.stop_midi()
+        self.midi_file=str(path);self._midi_song=song;self._midi_schedule=None
         self.midi_label.setText(Path(path).name)
+        blocked=self.midi_seek.blockSignals(True)
+        self.midi_seek.setRange(1,song.measures)
+        self.midi_seek.blockSignals(blocked)
+        self.midi_seek.setEnabled(True)
+        self._midi_markers=[None,None]
+        self.marker_a_button.setEnabled(True);self.marker_b_button.setEnabled(True)
+        self.refresh_midi_markers()
+        self.show_midi_measure(1)
+        self.diagnostics.record('midi_file_loaded',filename=Path(path).name,size=size,measures=song.measures,
+                                elapsed_ms=(time.perf_counter()-started)*1000)
+        return True
+
+    def preview_midi_measure(self,measure):
+        if self._midi_song:self.midi_measure.setText(f'小節 {measure:,} / {self._midi_song.measures:,}')
+
+    def show_midi_measure(self,measure):
+        blocked=self.midi_seek.blockSignals(True)
+        self.midi_seek.setValue(measure)
+        self.midi_seek.blockSignals(blocked)
+        self.preview_midi_measure(measure)
+
+    def update_midi_cursor(self):
+        if self._playback_id is None or self.midi_seek.isSliderDown():return
+        playhead=getattr(self.engine,'playhead',None)
+        if playhead and playhead[0]==self._playback_id:
+            measure=self._midi_song.measure_at(playhead[1])
+            if self.midi_seek.value()!=measure:self.show_midi_measure(measure)
+
+    def clear_midi_playback(self):
+        self.update_midi_cursor()
+        self._playback_id=None
+
+    def stop_midi(self):
+        self.clear_midi_playback()
+        self.engine.stop()
+        self.status('MIDI再生を停止しました。')
+
+    def toggle_midi_playback(self):
+        if self._playback_id is not None:self.stop_midi()
+        else:self.play()
+
+    def set_midi_marker(self,name):
+        if not self._midi_song:return
+        self.update_midi_cursor()
+        was_looping=self.ab_loop.isChecked()
+        self._midi_markers[0 if name=='A' else 1]=self.midi_seek.sliderPosition()
+        self.refresh_midi_markers()
+        if was_looping:self.change_midi_loop(self.ab_loop.isChecked())
+
+    def refresh_midi_markers(self):
+        start,end=self._midi_markers
+        self.marker_a_button.setText(f'A  {start:,}' if start is not None else 'A  —')
+        self.marker_b_button.setText(f'B  {end:,}' if end is not None else 'B  —')
+        self.midi_seek.set_markers(start,end)
+        valid=start is not None and end is not None and start<=end and self._midi_song.duration>0
+        self.ab_loop.setEnabled(valid)
+        if not valid:self.disable_midi_loop()
+
+    def disable_midi_loop(self):
+        blocked=self.ab_loop.blockSignals(True)
+        self.ab_loop.setChecked(False)
+        self.ab_loop.blockSignals(blocked)
+
+    def change_midi_loop(self,enabled):
+        self.update_midi_cursor()
+        start,end=self._midi_markers
+        if enabled and not start<=self.midi_seek.value()<=end:self.show_midi_measure(start)
+        if self._playback_id is not None:self.play()
+
+    def seek_midi(self,measure):
+        self.preview_midi_measure(measure)
+        start,end=self._midi_markers
+        if self.ab_loop.isChecked() and not start<=measure<=end:self.disable_midi_loop()
+        if self._playback_id is not None:self.play()
 
     def play(self):
         if self._reset_pending:self.status('XG RESETと再取得が終わるまでお待ちください。');return
         if not self.midi_file:self.open_midi()
-        if not self.midi_file:return
+        if not self._midi_song:return
         if not self.engine.connected:self.status('再生にはMIDI接続が必要です。');return
-        started=time.perf_counter()
         try:
             profile=self.session.profile
-            schedule=load_midi(self.midi_file,self.keep_setup.isChecked(),allow_tg300b=profile.tg300b_catalog,
-                               allow_lcd=profile.lcd and self.device_matches())
-            self.diagnostics.record('midi_file_loaded',filename=Path(self.midi_file).name,size=Path(self.midi_file).stat().st_size,
-                                    elapsed_ms=(time.perf_counter()-started)*1000,events=len(schedule),keep_setup=self.keep_setup.isChecked())
-            needed={e[2] for e in schedule}
-            if self.engine.transport and any(p not in self.engine.transport.outputs for p in needed):raise ValueError('曲に必要な出力ポートが未接続です。接続設定を確認してください。')
-            self.engine.submit('play',schedule);self.status('MIDI再生中')
+            options=(self.keep_setup.isChecked(),profile.tg300b_catalog,profile.lcd and self.device_matches())
+            if self._midi_schedule is None or self._midi_schedule[0]!=options:
+                events=self._midi_song.schedule(options[0],allow_tg300b=options[1],allow_lcd=options[2])
+                self._midi_schedule=(options,events)
+            loop=tuple(self._midi_markers) if self.ab_loop.isChecked() else None
+            self._playback_serial+=1
+            plan=self._midi_song.plan(self._midi_schedule[1],self.midi_seek.sliderPosition(),self._playback_serial,loop)
+            if self.engine.transport and not plan.ports().issubset(self.engine.transport.outputs):
+                raise ValueError('曲に必要な出力ポートが未接続です。接続設定を確認してください。')
+            self.engine.submit('play',plan)
+            self._playback_id=plan.token
+            self.status('MIDI再生中')
         except Exception as exc:
-            self.diagnostics.record('midi_file_load_error',filename=Path(self.midi_file).name,error=str(exc),traceback=traceback.format_exc())
+            if self._playback_id is not None:
+                self.clear_midi_playback()
+                self.engine.stop()
+            self.diagnostics.record('midi_playback_error',filename=Path(self.midi_file).name,error=str(exc),traceback=traceback.format_exc())
             self.error(str(exc))
 
     def save_session(self):
@@ -798,6 +920,10 @@ def main():
                 format0.tracks.append(mido.MidiTrack([mido.Message('note_on',note=60,velocity=90,time=0),mido.Message('note_off',note=60,time=480)]))
                 path0=data_dir/'smoke_format0.mid';format0.save(path0)
                 assert len(load_midi(path0))==2
+                assert window.select_midi_file(path0) and window.midi_seek.maximum()==1
+                window.marker_a_button.click();window.marker_b_button.click()
+                assert window.midi_seek.markers==(1,1) and window.ab_loop.isEnabled()
+                assert window.playback_shortcut.key().toString()=='Space'
                 window.lcd_page.text.setText('MU EDITOR')
                 window.lcd_page.grid.replace({(0,0),(7,5),(15,15)})
                 lcd_packets=window.lcd_page.packets(True,True)
@@ -822,7 +948,7 @@ def main():
                 assert window.session.snapshot()==before_language and window.engine.commands.qsize()==queued
                 report={'version':__version__,'pages':len(window.pages),'preferences':True,'models':len(PROFILES),'voices':len(window.catalog.data['voices']),'size':[window.width(),window.height()],
                         'python':sys.executable,'midi_roundtrip':True,'midi_formats_checked':[0,1],
-                        'lcd_midi_roundtrip':True,'theme':window.theme,'language':window.language,'voice_label':window.voice_name(0),'language_views':language_views,
+                        'lcd_midi_roundtrip':True,'midi_measure_controls':True,'theme':window.theme,'language':window.language,'voice_label':window.voice_name(0),'language_views':language_views,
                         'language_switch_preserves_session_and_midi':True}
                 atomic_write(data_dir/'smoke.json',json.dumps(report,indent=2).encode('utf-8'))
                 window.close();app.quit()

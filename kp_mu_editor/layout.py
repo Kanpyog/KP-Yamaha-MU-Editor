@@ -1,10 +1,10 @@
 """Main window arrangement; preferences stay outside the editing navigation."""
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction,QKeySequence,QShortcut
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QComboBox,QListWidget,QStackedWidget,
  QSplitter,QCheckBox,QPushButton,QProgressBar,QDialog,QDialogButtonBox,QLineEdit,QSizePolicy)
 from .schema import PROFILES
-from .widgets import button,label,InlineParams,DragSpinBox
+from .widgets import button,label,InlineParams,DragSpinBox,MeasureSlider
 from .pages import Mixer,Voices,Parts,Drums,Effects,Layers,Library,Settings
 from .lcd_page import LCDPage
 from . import __version__
@@ -70,6 +70,8 @@ def build_window(a):
     layout.addWidget(monitor_row)
     state=QWidget();state_row=QHBoxLayout(state);state_row.setContentsMargins(18,0,18,6)
     a.connection_label=label('未接続','font-size:11px;color:@muted@;');a.connection_label.setWordWrap(False);state_row.addWidget(a.connection_label)
+    a.unconfirmed_label=label('実機値未確認','font-size:11px;color:@muted@;');a.unconfirmed_label.setWordWrap(False);a.unconfirmed_label.hide()
+    state_row.addWidget(a.unconfirmed_label)
     state_row.addStretch();a.validation=label('MU500：実機検証基準','font-size:11px;color:@muted@;');a.validation.setWordWrap(False);state_row.addWidget(a.validation);layout.addWidget(state)
 
     body=QSplitter();navpanel=QWidget();navpanel.setObjectName('navigationPanel');nl=QVBoxLayout(navpanel);nl.setContentsMargins(0,0,0,12)
@@ -93,7 +95,29 @@ def build_window(a):
     row.addStretch();fl.addLayout(row);a.update_keyboard()
     row=QHBoxLayout();row.addWidget(button('MIDIファイル',a.open_midi));a.midi_label=label('ファイル未選択');row.addWidget(a.midi_label,1)
     a.keep_setup=QCheckBox('曲の音色・設定を反映');row.addWidget(a.keep_setup)
-    a.loop=QCheckBox('ループ');row.addWidget(a.loop);row.addWidget(button('再生',a.play));row.addWidget(button('停止',a.engine.stop));fl.addLayout(row);layout.addWidget(footer)
+    play=button('再生',a.play);play.setToolTip('カーソルの小節から再生します（Space）。');row.addWidget(play)
+    stop=button('停止',a.stop_midi);stop.setToolTip('再生を停止し、カーソル位置を保持します（Space）。');row.addWidget(stop)
+    fl.addLayout(row)
+
+    timeline=QHBoxLayout()
+    a.midi_measure=label('小節 — / —');a.midi_measure.setMinimumWidth(96);timeline.addWidget(a.midi_measure)
+    a.midi_seek=MeasureSlider();a.midi_seek.setRange(1,1);a.midi_seek.setEnabled(False)
+    a.midi_seek.setAccessibleName('MIDI playback measure')
+    a.midi_seek.sliderMoved.connect(a.preview_midi_measure);a.midi_seek.valueChanged.connect(a.seek_midi)
+    timeline.addWidget(a.midi_seek,1)
+    a.marker_a_button=button('A  —',lambda:a.set_midi_marker('A'))
+    a.marker_a_button.setToolTip('カーソルの小節をAに設定します。')
+    a.marker_b_button=button('B  —',lambda:a.set_midi_marker('B'))
+    a.marker_b_button.setToolTip('カーソルの小節をBに設定します。')
+    for marker in (a.marker_a_button,a.marker_b_button):
+        marker.setMinimumWidth(62);marker.setEnabled(False);timeline.addWidget(marker)
+    a.ab_loop=QPushButton('A–Bループ');a.ab_loop.setObjectName('midiLoop');a.ab_loop.setCheckable(True);a.ab_loop.setEnabled(False)
+    a.ab_loop.setToolTip('AからBに指定した小節の末尾までを繰り返します。')
+    a.ab_loop.toggled.connect(a.change_midi_loop);timeline.addWidget(a.ab_loop)
+    fl.addLayout(timeline);layout.addWidget(footer)
+    a.playback_shortcut=QShortcut(QKeySequence(Qt.Key.Key_Space),a)
+    a.playback_shortcut.setAutoRepeat(False)
+    a.playback_shortcut.activated.connect(a.toggle_midi_playback)
     a.progress=QProgressBar();a.progress.setMaximumWidth(210);a.progress.setVisible(False);a.statusBar().addPermanentWidget(a.progress)
 
     a.preferences_dialog=QDialog(a);a.preferences_dialog.setWindowTitle('環境設定');a.preferences_dialog.resize(1020,760)
